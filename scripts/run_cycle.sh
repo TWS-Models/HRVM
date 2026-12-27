@@ -15,23 +15,26 @@ source "$REPO/config/domain.env"
 
 RUN=${RUN_DIR:-$REPO/run}
 OUT=${OUT_DIR:-$REPO/out}
-GEO_EM=$REPO/static/geo_em.d01.nc
 
 ulimit -s unlimited 2>/dev/null || true
-[[ -f $GEO_EM ]] || die "static/geo_em.d01.nc is missing - run the make-geo workflow once first"
 
-# Refuse to use a stale geogrid built for a different DX/DY. This catches the
+# Refuse to use a stale geogrid built for a different layout. This catches the
 # common case where domain.env changed but make-geo was not rerun.
-geo_header=$(ncdump -h "$GEO_EM") || die "could not inspect $GEO_EM"
-geo_dx=$(awk -F= '/:DX[[:space:]]*=/ {gsub(/[ ;f]/,"",$2); print $2; exit}' <<< "$geo_header")
-geo_dy=$(awk -F= '/:DY[[:space:]]*=/ {gsub(/[ ;f]/,"",$2); print $2; exit}' <<< "$geo_header")
-[[ -n $geo_dx && -n $geo_dy ]] || die "could not read DX/DY from $GEO_EM"
-awk -v actual="$geo_dx" -v expected="$DX" 'BEGIN {exit !(actual+0 == expected+0)}' || die "static geo_em DX=$geo_dx but config requires DX=$DX; run the make-geo workflow before forecasting"
-awk -v actual="$geo_dy" -v expected="$DX" 'BEGIN {exit !(actual+0 == expected+0)}' || die "static geo_em DY=$geo_dy but config requires DY=$DX; run the make-geo workflow before forecasting"
-for dim in "WEST-EAST $E_WE" "SOUTH-NORTH $E_SN"; do
-  read -r name want <<< "$dim"
-  have=$(awk -v key=":${name}_GRID_DIMENSION" '$1==key {print $3; exit}' <<< "$geo_header")
-  [[ $have == "$want" ]] || die "static geo_em $name size is '$have' but config requires $want; run the make-geo workflow"
+for spec in "d01 $DX $E_WE $E_SN" "d02 1350 64 52" "d03 450 64 52" "d04 150 64 58" "d05 50 97 67"; do
+  read -r dom dx we sn <<< "$spec"
+  (( 10#${dom#d} <= MAX_DOM )) || continue
+  geo=$REPO/static/geo_em.$dom.nc
+  [[ -f $geo ]] || die "static/geo_em.$dom.nc is missing - run the make-geo workflow first"
+  geo_header=$(ncdump -h "$geo") || die "could not inspect $geo"
+  for key in DX DY; do
+    have=$(awk -F= -v k=":$key[[:space:]]*=" '$0 ~ k {gsub(/[ ;f]/,"",$2); print $2; exit}' <<< "$geo_header")
+    awk -v a="$have" -v e="$dx" 'BEGIN {exit !(a+0 == e+0)}' || die "$geo has $key=$have, config requires $dx; run make-geo"
+  done
+  for dim in "WEST-EAST $we" "SOUTH-NORTH $sn"; do
+    read -r name want <<< "$dim"
+    have=$(awk -v key=":${name}_GRID_DIMENSION" '$1==key {print $3; exit}' <<< "$geo_header")
+    [[ $have == "$want" ]] || die "$geo $name size is '$have' but config requires $want; run make-geo"
+  done
 done
 [[ $FCST_HOURS =~ ^[0-9]+$ ]] || die "FCST_HOURS must be an integer, got '$FCST_HOURS'"
 
@@ -83,7 +86,7 @@ cp /opt/WPS/metgrid/gribmap.txt metgrid/ 2>/dev/null || true
 # RAP awp130bgrb does not carry HRRR's QNWFA/QNIFA input fields.
 # HRVM uses standard Thompson (mp_physics=8), which takes no aerosol input.
 ln -s /opt/WPS/ungrib/Variable_Tables/Vtable.raphrrr Vtable   # RAP native (hybrid) levels
-cp "$GEO_EM" .
+cp "$REPO"/static/geo_em.d0[1-5].nc .
 
 # STAGE: all (default), wps (only the hours in HOURS), or model (met_em from met-in/)
 STAGE=${STAGE:-all}
@@ -114,7 +117,7 @@ if [[ $STAGE == model ]]; then
 fi
 ls met_em.d01.*.nc > /dev/null || die "no met_em files were produced"
 if [[ $STAGE == wps ]]; then
-  tar -cf "$REPO/met.tar" met_em.d01.*.nc
+  tar -cf "$REPO/met.tar" met_em.d0*.nc
   exit 0
 fi
 
@@ -124,7 +127,7 @@ for f in /opt/WRF/run/*; do
   b=${f##*/}
   [[ $b == namelist.input ]] || ln -sf "$f" .
 done
-ln -s ../wps/met_em.d01.*.nc .
+ln -s ../wps/met_em.d0*.nc .
 
 first=$(ls met_em.d01.*.nc | head -n1)
 # num_metgrid_levels is a netCDF dimension; NUM_METGRID_SOIL_LEVELS is a global attribute.
@@ -205,7 +208,7 @@ grep -q 'SUCCESS COMPLETE WRF' rsl.error.0000 || { tail -n 30 rsl.error.0000 || 
 # The patched WRF image adds two fields. Warn if they are missing, but never
 # throw away a finished forecast over two map layers.
 missing=0
-for f in "$RUN"/wrf/wrfout_d01_*; do
+for f in "$RUN"/wrf/wrfout_d0${MAX_DOM}_*; do
   [[ -s $f ]] || continue
   hdr=$(ncdump -h "$f")
   for var in UP_HELI_0_3KM_MAX LTG_RATE_MAX_1H; do
@@ -227,12 +230,12 @@ done
 # Colons are not allowed in uploaded artifact file names, so 00:00:00 becomes 00-00-00.
 echo "== copying wrfout files to $OUT/wrfout"
 mkdir -p "$OUT/wrfout"
-for f in "$RUN"/wrf/wrfout_d01_*; do
+for f in "$RUN"/wrf/wrfout_d0${MAX_DOM}_*; do
   cp "$f" "$OUT/wrfout/$(basename "${f//:/-}")"
 done
 
 # ---- plots -----------------------------------------------------------------
 echo "== plotting"
-python3 "$REPO/scripts/plot.py" fcst --wrfout "$RUN"/wrf/wrfout_d01_* --outdir "$OUT/site" --cycle "$CYCLE"
-[[ -n ${SKIP_TILES:-} ]] || python3 "$REPO/scripts/tiles.py" "$OUT/site/map" "$RUN"/wrf/wrfout_d01_* || echo "map layers failed"
+python3 "$REPO/scripts/plot.py" fcst --wrfout "$RUN"/wrf/wrfout_d0${MAX_DOM}_* --outdir "$OUT/site" --cycle "$CYCLE"
+[[ -n ${SKIP_TILES:-} ]] || python3 "$REPO/scripts/tiles.py" "$OUT/site/map" "$RUN"/wrf/wrfout_d0${MAX_DOM}_* || echo "map layers failed"
 echo "== done: $OUT/site"

@@ -2,11 +2,15 @@ name: wrf-forecast
 
 on:
   schedule:
-    # One run per 3-hourly cycle. The planner starts before RAP has finished
-    # posting and waits for it, so the model starts as soon as the data is there.
-    - cron: "45 0,3,6,9,12,15,18,21 * * *"
+    # One daytime run from the 18Z cycle (10 AM PST), when dust devils form.
+    - cron: "45 18 * * *"
   workflow_dispatch:
     inputs:
+      red_box_test:
+        description: "Test: add the 50 m red-box grid (1 hour forecast unless set)"
+        required: false
+        type: boolean
+        default: false
       cycle:
         description: "RAP cycle to use, YYYYMMDDHH in UTC (any hour) (blank = newest available)"
         required: false
@@ -56,6 +60,9 @@ concurrency:
 permissions:
   contents: write
   packages: read
+
+env:
+  MAX_DOM: ${{ inputs.red_box_test && '5' || '4' }}
 
 jobs:
 
@@ -110,11 +117,7 @@ jobs:
             return 0
           }
           hours_for_cycle() {
-            local h=$((10#${1:8:2}))
-            if (( h % 6 == 0 )); then echo 24
-            elif (( h % 3 == 0 )); then echo 18
-            else echo "${FCST_HOURS:-12}"
-            fi
+            if (( MAX_DOM == 5 )); then echo 1; else echo "${FCST_HOURS:-6}"; fi
           }
           valid_cycle() {
             [[ "$1" =~ ^[0-9]{10}$ ]] || return 1
@@ -221,7 +224,7 @@ jobs:
           HOURS: ${{ matrix.fhr }}
         run: |
           docker run --rm --ulimit stack=-1:-1 -v "$PWD":/work \
-            -e CYCLE -e FCST_HOURS -e HOURS -e STAGE=wps \
+            -e CYCLE -e FCST_HOURS -e HOURS -e MAX_DOM -e STAGE=wps \
             "$IMAGE" bash /work/scripts/run_cycle.sh
 
       - uses: actions/upload-artifact@v4
@@ -299,7 +302,7 @@ jobs:
           rc=0
           docker run --rm --ulimit stack=-1:-1 \
             -v "$PWD":/work \
-            -e CYCLE -e FCST_HOURS -e NP -e URBAN -e E_VERT -e DZBOT -e SAVE_WRFDA_INPUTS -e ENABLE_METAR_ASSIMILATION -e ENABLE_NDBC_ASSIMILATION -e ENABLE_SATELLITE_AMV_ASSIMILATION -e STAGE=model -e SKIP_TILES=1 \
+            -e CYCLE -e FCST_HOURS -e MAX_DOM -e NP -e URBAN -e E_VERT -e DZBOT -e SAVE_WRFDA_INPUTS -e ENABLE_METAR_ASSIMILATION -e ENABLE_NDBC_ASSIMILATION -e ENABLE_SATELLITE_AMV_ASSIMILATION -e STAGE=model -e SKIP_TILES=1 \
             "$IMAGE" bash /work/scripts/run_cycle.sh || rc=$?
           echo "$rc" > /tmp/wrf_exit
           wait "$publisher" || true
@@ -333,7 +336,7 @@ jobs:
         run: |
           mkdir -p verify-out
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/work "$IMAGE" \
-            bash -c 'python3 /work/scripts/verify.py save /work/verify-out/${{ needs.plan.outputs.cycle }}.npz /work/run/wrf/wrfout_d01_*'
+            bash -c 'python3 /work/scripts/verify.py save /work/verify-out/${{ needs.plan.outputs.cycle }}.npz /work/run/wrf/wrfout_d0${{ env.MAX_DOM }}_*'
 
       - uses: actions/upload-artifact@v4
         continue-on-error: true
@@ -348,7 +351,7 @@ jobs:
         continue-on-error: true
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e MPLCONFIGDIR=/tmp -v "$PWD":/work "$IMAGE" \
-            bash -c 'python3 /work/scripts/tiles.py /work/live_out/map /work/run/wrf/wrfout_d01_*'
+            bash -c 'python3 /work/scripts/tiles.py /work/live_out/map /work/run/wrf/wrfout_d0${{ env.MAX_DOM }}_*'
           sudo mkdir -p out/site/map out/site/observations
           sudo cp live_out/map/*.png live_out/map/layers.json live_out/map/index.html out/site/map/
           if [[ -d live_out/observations ]]; then sudo cp live_out/observations/* out/site/observations/; fi
