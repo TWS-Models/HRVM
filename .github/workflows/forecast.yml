@@ -1,0 +1,462 @@
+name: wrf-forecast
+
+on:
+  schedule:
+    # One run per 3-hourly cycle. The planner starts before RAP has finished
+    # posting and waits for it, so the model starts as soon as the data is there.
+    - cron: "45 0,3,6,9,12,15,18,21 * * *"
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: "RAP cycle to use, YYYYMMDDHH in UTC (any hour) (blank = newest available)"
+        required: false
+        default: ""
+      fcst_hours:
+        description: "Forecast length in hours (blank = value from config/domain.env)"
+        required: false
+        default: ""
+      save_wrfda_inputs:
+        description: "Save wrfinput_d01 and wrfbdy_d01 for historical WRFDA testing"
+        required: false
+        type: boolean
+        default: false
+      urban:
+        description: "Experiment: 1 = Noah + urban canopy, 0 = RUC (blank = config/domain.env)"
+        required: false
+        default: ""
+      e_vert:
+        description: "Experiment: vertical levels (blank = config/domain.env)"
+        required: false
+        default: ""
+      dzbot:
+        description: "Experiment: lowest layer thickness in metres (blank = config/domain.env)"
+        required: false
+        default: ""
+      enable_metar_assimilation:
+        description: "Assimilate ASOS/METAR surface reports with radar"
+        required: false
+        type: boolean
+        default: true
+      enable_ndbc_assimilation:
+        description: "Experimental: assimilate NDBC buoy/C-MAN observations with radar (replaces METAR for this run)"
+        required: false
+        type: boolean
+        default: false
+      enable_satellite_amv_assimilation:
+        description: "Assimilate NCEP GDAS satellite atmospheric motion vectors (AMVs) with radar"
+        required: false
+        type: boolean
+        default: true
+
+# Never run two cycles at once; a late run waits for the previous one.
+concurrency:
+  group: wrf-forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      cycle: ${{ steps.p.outputs.cycle }}
+      hours: ${{ steps.p.outputs.hours }}
+      matrix: ${{ steps.p.outputs.matrix }}
+      save_init: ${{ steps.p.outputs.save_init }}
+      enable_metar: ${{ steps.p.outputs.enable_metar }}
+      enable_ndbc: ${{ steps.p.outputs.enable_ndbc }}
+      enable_satellite_amv: ${{ steps.p.outputs.enable_satellite_amv }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find newest fully completed RAP cycle
+        id: p
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_CYCLE: ${{ inputs.cycle }}
+          REQUESTED_HOURS: ${{ inputs.fcst_hours }}
+          SAVE_INIT: ${{ github.event_name == 'workflow_dispatch' && inputs.save_wrfda_inputs || false }}
+          ENABLE_METAR: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_metar_assimilation }}
+          ENABLE_NDBC: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_ndbc_assimilation || false }}
+          ENABLE_SATELLITE_AMV: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_satellite_amv_assimilation || false }}
+        run: |
+          source scripts/lib.sh
+          source config/domain.env
+
+          check_cycle() {
+            local cycle="$1" hours="$2"
+            local nat_url soil_idx soil_count fhr fh
+            for fhr in $(seq 0 "$hours"); do
+              printf -v fh "%02d" "$fhr"
+              nat_url="$(rap_url "$cycle" "$fhr")"
+              if ! curl -fsSI --max-time 25 --retry 2 --retry-delay 3 "$nat_url" >/dev/null; then
+                echo "Missing RAP native file: cycle=$cycle f$fh"
+                return 1
+              fi
+              if ! soil_idx=$(curl -fsS --max-time 25 --retry 2 --retry-delay 3 "$nat_url.idx"); then
+                echo "Missing RAP native index (including soil fields): cycle=$cycle f$fh"
+                return 1
+              fi
+              soil_count=$(awk -F: '$4=="TSOIL" || $4=="SOILW" {n++} END {print n+0}' <<< "$soil_idx")
+              if [[ "$soil_count" -ne 18 ]]; then
+                echo "Incomplete RAP native soil fields: cycle=$cycle f$fh has $soil_count of 18 expected records"
+                return 1
+              fi
+            done
+            return 0
+          }
+          hours_for_cycle() {
+            local h=$((10#${1:8:2}))
+            if (( h % 6 == 0 )); then echo 24
+            elif (( h % 3 == 0 )); then echo 18
+            else echo "${FCST_HOURS:-12}"
+            fi
+          }
+          valid_cycle() {
+            [[ "$1" =~ ^[0-9]{10}$ ]] || return 1
+            [[ "${1:8:2}" =~ ^([01][0-9]|2[0-3])$ ]]
+          }
+
+          if [[ -n "$REQUESTED_HOURS" ]]; then
+            [[ "$REQUESTED_HOURS" =~ ^[1-9][0-9]?$ ]] && (( REQUESTED_HOURS <= 24 )) || { echo "Invalid forecast length '$REQUESTED_HOURS'; use 1-24."; exit 1; }
+          fi
+
+          if [[ -n "$REQUESTED_CYCLE" ]]; then
+            SELECTED="$REQUESTED_CYCLE"
+            valid_cycle "$SELECTED" || { echo "Invalid cycle '$SELECTED'; use any UTC hour 00-23Z."; exit 1; }
+            HOURS="${REQUESTED_HOURS:-$(hours_for_cycle "$SELECTED")}"
+            check_cycle "$SELECTED" "$HOURS" || { echo "Requested RAP cycle $SELECTED is incomplete; refusing to start WPS."; exit 1; }
+          elif [[ "$EVENT_NAME" == schedule ]]; then
+            # The 3-hourly cycle this run is for. Counting back 45 minutes keeps
+            # the right one even when GitHub starts the job a couple of hours late.
+            target=$(( ($(date -u +%s) - 2700) / 10800 * 10800 ))
+            SELECTED=$(date -u -d "@$target" +%Y%m%d%H)
+            HOURS="${REQUESTED_HOURS:-$(hours_for_cycle "$SELECTED")}"
+            deadline=$(( $(date +%s) + 5400 ))
+            until check_cycle "$SELECTED" "$HOURS"; do
+              # If only the extension past f21 is missing, run 21 h rather than nothing.
+              if (( $(date +%s) >= deadline )); then
+                (( HOURS > 21 )) && check_cycle "$SELECTED" 21 || { echo "RAP cycle $SELECTED still incomplete after 90 minutes."; exit 1; }
+                echo "::warning::Boundary data past f21 is missing; running 21 h."
+                HOURS=21
+                break
+              fi
+              sleep 120
+            done
+          else
+            # Blank manual runs: newest complete cycle. GitHub can
+            # start scheduled jobs late, so never derive the cycle from "now - 2h".
+            SELECTED=""
+            # Floor UTC to the latest completed hourly RAP cycle.
+            now_hour=$(date -u +%H)
+            base_hour=$((10#$now_hour))
+            base_day=$(date -u +%Y%m%d)
+            base_cycle=$(printf '%s%02d' "$base_day" "$base_hour")
+            base_epoch=$(date -u -d "${base_day} ${base_hour}:00:00" +%s)
+            for off in 0 1 2 3 4 5; do
+              candidate=$(date -u -d "@$((base_epoch - off * 3600))" +%Y%m%d%H)
+              valid_cycle "$candidate" || continue
+              if [[ -n "$REQUESTED_HOURS" ]]; then candidate_hours="$REQUESTED_HOURS"; else candidate_hours=$(hours_for_cycle "$candidate"); fi
+              if check_cycle "$candidate" "$candidate_hours"; then
+                SELECTED="$candidate"
+                HOURS="$candidate_hours"
+                break
+              fi
+            done
+            [[ -n "$SELECTED" ]] || { echo "No recent fully available hourly RAP cycle (including native soil fields) found."; exit 1; }
+          fi
+          if ! [[ "$HOURS" =~ ^[0-9]+$ ]] || (( HOURS < 1 || HOURS > 24 )); then echo "Invalid forecast length: $HOURS"; exit 1; fi
+          [[ "$SELECTED" =~ ^[0-9]{10}$ ]] || { echo "Invalid cycle: $SELECTED"; exit 1; }
+          echo "SELECTED RAP CYCLE: $SELECTED"
+          echo "FORECAST LENGTH: $HOURS hours"
+          echo "cycle=$SELECTED" >> "$GITHUB_OUTPUT"
+          echo "hours=$HOURS" >> "$GITHUB_OUTPUT"
+          echo "matrix=[$(seq -s, 0 "$HOURS")]" >> "$GITHUB_OUTPUT"
+          echo "save_init=$SAVE_INIT" >> "$GITHUB_OUTPUT"
+          # PREPBUFR satellite mode contains conventional observations and is read
+          # through WRFDA's BUFR path, so it replaces the separate LITTLE_R streams.
+          if [[ "$ENABLE_SATELLITE_AMV" == true ]]; then
+            ENABLE_METAR=false
+            ENABLE_NDBC=false
+          else
+            [[ "$ENABLE_NDBC" != true ]] || ENABLE_METAR=false
+          fi
+          echo "enable_metar=$ENABLE_METAR" >> "$GITHUB_OUTPUT"
+          echo "enable_ndbc=$ENABLE_NDBC" >> "$GITHUB_OUTPUT"
+          echo "enable_satellite_amv=$ENABLE_SATELLITE_AMV" >> "$GITHUB_OUTPUT"
+
+  wps:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        fhr: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Deleting these takes 1-2 minutes, so only do it when space is short.
+      - name: Free disk space
+        run: |
+          if (( $(df --output=avail -BG / | tail -n1 | tr -dc 0-9) < 25 )); then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          fi
+          df -h /
+
+      - name: Pull WRF image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}/wrf:latest"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull "$IMAGE"
+
+      - name: Prepare one forecast hour
+        env:
+          CYCLE: ${{ needs.plan.outputs.cycle }}
+          FCST_HOURS: ${{ needs.plan.outputs.hours }}
+          HOURS: ${{ matrix.fhr }}
+        run: |
+          docker run --rm --ulimit stack=-1:-1 -v "$PWD":/work \
+            -e CYCLE -e FCST_HOURS -e HOURS -e STAGE=wps \
+            "$IMAGE" bash /work/scripts/run_cycle.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: met-${{ matrix.fhr }}
+          path: met.tar
+          retention-days: 1
+
+  forecast:
+    needs: [plan, wps]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          if (( $(df --output=avail -BG / | tail -n1 | tr -dc 0-9) < 25 )); then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          fi
+          df -h /
+
+      - name: Pull WRF image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}/wrf:latest"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull "$IMAGE"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: met-*
+          path: met-dl
+
+      - name: Collect met files
+        run: |
+          mkdir met-in
+          for d in met-dl/met-*; do mv "$d/met.tar" "met-in/${d##*/}.tar"; done
+
+      - name: Cache Thompson lookup tables
+        uses: actions/cache@v4
+        with:
+          path: cache/thompson
+          key: thompson-wrf471-${{ hashFiles('Dockerfile') }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Get current radar and weather reports for hour 0
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          CYCLE: ${{ needs.plan.outputs.cycle }}
+        run: |
+          pip install -q numpy pygrib
+          python3 scripts/obs_frame0.py "$CYCLE" obs0.npz
+
+      - name: Run forecast cycle (mandatory NEXRAD velocity WRFDA)
+        env:
+          CYCLE: ${{ needs.plan.outputs.cycle }}
+          FCST_HOURS: ${{ needs.plan.outputs.hours }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODELDATA_TOKEN: ${{ secrets.MODELDATA_TOKEN }}
+          NP: 4
+          URBAN: ${{ inputs.urban }}
+          E_VERT: ${{ inputs.e_vert }}
+          DZBOT: ${{ inputs.dzbot }}
+          SAVE_WRFDA_INPUTS: ${{ needs.plan.outputs.save_init }}
+          ENABLE_METAR_ASSIMILATION: ${{ needs.plan.outputs.enable_metar }}
+          ENABLE_NDBC_ASSIMILATION: ${{ needs.plan.outputs.enable_ndbc }}
+          ENABLE_SATELLITE_AMV_ASSIMILATION: ${{ needs.plan.outputs.enable_satellite_amv }}
+        run: |
+          bash scripts/publish_live.sh & publisher=$!
+          rc=0
+          docker run --rm --ulimit stack=-1:-1 \
+            -v "$PWD":/work \
+            -e CYCLE -e FCST_HOURS -e NP -e URBAN -e E_VERT -e DZBOT -e SAVE_WRFDA_INPUTS -e ENABLE_METAR_ASSIMILATION -e ENABLE_NDBC_ASSIMILATION -e ENABLE_SATELLITE_AMV_ASSIMILATION -e STAGE=model -e SKIP_TILES=1 \
+            "$IMAGE" bash /work/scripts/run_cycle.sh || rc=$?
+          echo "$rc" > /tmp/wrf_exit
+          wait "$publisher" || true
+          exit "$rc"
+
+      - name: Fix ownership of outputs
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" out || true
+
+      - name: Upload outputs (maps + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forecast-${{ github.run_number }}
+          path: out
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: Upload WRFDA initialization bundle
+        if: always() && needs.plan.outputs.save_init == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wrfda-init-${{ needs.plan.outputs.cycle }}
+          path: out/initialization/
+          retention-days: 7
+          if-no-files-found: error
+
+      # Kept for verify.yml, which scores them once the observations are in.
+      - name: Save surface fields for verification
+        continue-on-error: true
+        run: |
+          mkdir -p verify-out
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/work "$IMAGE" \
+            bash -c 'python3 /work/scripts/verify.py save /work/verify-out/${{ needs.plan.outputs.cycle }}.npz /work/run/wrf/wrfout_d01_*'
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: verify-${{ github.run_number }}
+          path: verify-out
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # Only reached when the run succeeded, so the published page is always the last good forecast.
+      - name: Add map layers (reuses the ones made during the run)
+        continue-on-error: true
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e MPLCONFIGDIR=/tmp -v "$PWD":/work "$IMAGE" \
+            bash -c 'python3 /work/scripts/tiles.py /work/live_out/map /work/run/wrf/wrfout_d01_*'
+          sudo mkdir -p out/site/map out/site/observations
+          sudo cp live_out/map/*.png live_out/map/layers.json live_out/map/index.html out/site/map/
+          if [[ -d live_out/observations ]]; then sudo cp live_out/observations/* out/site/observations/; fi
+
+      - name: Make the live forecast the site homepage
+        run: |
+          if [[ -f out/site/index.html ]]; then sudo cp out/site/index.html out/site/forecast.html; fi
+          sudo cp web/live.html out/site/index.html
+          sudo cp web/live.html out/site/live.html
+
+      - name: Check out central ModelData repository
+        uses: actions/checkout@v4
+        with:
+          repository: Temecula-Weather-Service/ModelData
+          ref: main
+          token: ${{ secrets.MODELDATA_TOKEN }}
+          path: modeldata
+
+      - name: Publish HRVM to ModelData
+        env:
+          CYCLE: ${{ needs.plan.outputs.cycle }}
+          FORECAST_HOURS: ${{ needs.plan.outputs.hours }}
+          MODELDATA_TOKEN: ${{ secrets.MODELDATA_TOKEN }}
+          GH_TOKEN: ${{ secrets.MODELDATA_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${MODELDATA_TOKEN:-}" || { echo "::error::MODELDATA_TOKEN secret is missing"; exit 1; }
+
+          git clone --depth 1 --branch live \
+            "https://x-access-token:${MODELDATA_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "$RUNNER_TEMP/hrvm-live"
+
+          mapfile -t netcdf_files < <(find "$RUNNER_TEMP/hrvm-live/netcdf" -maxdepth 1 -type f -name '*.nc' -size +0c | sort)
+          if ((${#netcdf_files[@]} == 0)); then echo "::error::No NetCDF files found in the HRVM live branch root netcdf/ directory"; exit 1; fi
+
+          tag="hrvm-${CYCLE}"
+          release_repo="Temecula-Weather-Service/ModelData"
+          if gh release view "$tag" --repo "$release_repo" >/dev/null 2>&1; then
+            gh release upload "$tag" "${netcdf_files[@]}" --repo "$release_repo" --clobber
+          else
+            gh release create "$tag" "${netcdf_files[@]}" \
+              --repo "$release_repo" \
+              --title "HRVM ${CYCLE} forecast" \
+              --notes "HRVM ${FORECAST_HOURS}-hour forecast initialized at ${CYCLE} UTC. Hourly NetCDF forecast files are attached to this release."
+          fi
+
+          mkdir -p modeldata/HRVM/forecast/latest
+          rm -rf modeldata/HRVM/forecast/latest/site
+          cp -a out/site modeldata/HRVM/forecast/latest/site
+
+          TAG="$tag"
+          export CYCLE FORECAST_HOURS TAG
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          cycle = os.environ["CYCLE"]
+          tag = os.environ["TAG"]
+          files = sorted((Path(os.environ["RUNNER_TEMP"]) / "hrvm-live" / "netcdf").glob("*.nc"))
+          base = f"https://github.com/Temecula-Weather-Service/ModelData/releases/download/{tag}/"
+          manifest = {
+              "model": "HRVM",
+              "cycle": cycle,
+              "cycle_time_utc": datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc).isoformat(),
+              "forecast_hours": int(os.environ["FORECAST_HOURS"]),
+              "generated_at": datetime.now(timezone.utc).isoformat(),
+              "release_tag": tag,
+              "site_url": "https://models.temeculaweatherservice.com/HRVM/forecast/latest/site/",
+              "netcdf": [
+                  {"filename": p.name, "url": base + p.name}
+                  for p in files
+              ],
+          }
+          out = Path("modeldata/latest/HRVM.json")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+          PY
+
+          git -C modeldata config user.name "github-actions[bot]"
+          git -C modeldata config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C modeldata add HRVM/forecast/latest/site latest/HRVM.json
+          git -C modeldata commit -m "Publish HRVM ${CYCLE} forecast"
+          for attempt in 1 2 3 4 5 6 7 8; do
+            git -C modeldata pull -q --rebase origin main && git -C modeldata push origin HEAD:main && break
+            if [ "$attempt" = 8 ]; then echo "::error::Could not push to ModelData"; exit 1; fi
+            sleep $((RANDOM % 10 + 1))
+          done
+
+
+      - name: Package site for GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: out/site
+
+  deploy:
+    needs: forecast
+    runs-on: ubuntu-latest
+    # Pages must be enabled once (Settings > Pages > Source: GitHub Actions);
+    # until then this job fails but does not fail the workflow.
+    continue-on-error: true
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

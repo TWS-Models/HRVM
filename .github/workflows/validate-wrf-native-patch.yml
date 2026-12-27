@@ -1,0 +1,91 @@
+name: validate-wrf-native-patch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/patch_wrf.py"
+      - "Dockerfile"
+      - "config/namelist.input.template"
+      - "scripts/tiles.py"
+      - ".github/workflows/validate-wrf-native-patch.yml"
+  pull_request:
+    paths:
+      - "scripts/patch_wrf.py"
+      - "Dockerfile"
+      - "config/namelist.input.template"
+      - "scripts/tiles.py"
+      - ".github/workflows/validate-wrf-native-patch.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-patched-wrf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install WRF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gfortran csh tcsh m4 perl file curl \
+            libnetcdf-dev libnetcdff-dev netcdf-bin \
+            libopenmpi-dev openmpi-bin
+
+      - name: Prepare NetCDF environment
+        run: |
+          sudo mkdir -p /opt/netcdf
+          sudo ln -s /usr/include /opt/netcdf/include
+          sudo ln -s /usr/lib/x86_64-linux-gnu /opt/netcdf/lib
+          echo "NETCDF=/opt/netcdf" >> "$GITHUB_ENV"
+          echo "NETCDF_classic=1" >> "$GITHUB_ENV"
+          echo "WRFIO_NCD_LARGE_FILE_SUPPORT=1" >> "$GITHUB_ENV"
+          echo "WRF_EM_CORE=1" >> "$GITHUB_ENV"
+          echo "WRF_NMM_CORE=0" >> "$GITHUB_ENV"
+          echo "OMPI_ALLOW_RUN_AS_ROOT=1" >> "$GITHUB_ENV"
+          echo "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1" >> "$GITHUB_ENV"
+
+      - name: Download WRF 4.7.1 source
+        run: |
+          mkdir -p /tmp/WRF
+          curl -fsSL --retry 3 \
+            https://github.com/wrf-model/WRF/releases/download/v4.7.1/v4.7.1.tar.gz \
+            | tar -xz --strip-components=1 -C /tmp/WRF
+
+      - name: Apply and syntax-check HRVM diagnostics patch
+        run: |
+          python3 -m py_compile scripts/patch_wrf.py
+          python3 scripts/patch_wrf.py /tmp/WRF
+
+      - name: Configure and compile patched WRF
+        working-directory: /tmp/WRF
+        run: |
+          printf '34\n1\n' | ./configure
+          grep -Eq '^DMPARALLEL[[:space:]]*=[[:space:]]*1' configure.wrf
+          grep -Eq '^SFC[[:space:]]*=[[:space:]]*gfortran' configure.wrf
+          # Same optimisation flags as the Dockerfile.
+          sed -i -E '/^FCOPTIM[[:space:]]*=/ s/-O2/-O3 -march=x86-64-v3/' configure.wrf
+          grep -Eq '^FCOPTIM[[:space:]]*=.*-march=x86-64-v3' configure.wrf
+          ./compile em_real > compile.log 2>&1 || {
+            tail -n 180 compile.log
+            exit 1
+          }
+          echo "== WRF executable locations after compile"
+          find main run -maxdepth 2 \( -name 'wrf.exe' -o -name 'real.exe' \) -ls 2>/dev/null || true
+          # WRF's csh compile script exits 0 even when its final make fails.
+          # Verify the real binaries in main/, not the run/ symlinks.
+          for exe in wrf.exe real.exe; do
+            if [[ ! -x "main/$exe" || -L "main/$exe" ]]; then
+              echo "::error::Missing compiled binary main/$exe; showing compile.log tail."
+              tail -n 180 compile.log || true
+              echo "== Relevant make/compiler errors"
+              grep -Ein -C 3 '(^|[[:space:]])(fatal error|error:|undefined reference|Error [0-9]|make: \*\*\*)' compile.log | tail -n 160 || true
+              exit 1
+            fi
+            echo "Found real executable: main/$exe"
+          done
+          echo "Patched WRF 4.7.1 compiled successfully."
