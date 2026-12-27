@@ -6,6 +6,10 @@ Initialized from NOAA RAP and nested down to a 150 m large-eddy grid over Perris
 
 **This does not resolve individual dust devils**, which are mostly 10-100 m wide. At 150 m the model can show the larger convective circulations and convergence lines where they are favoured. Terrain and land use come from roughly 1 km data.
 
+## Red-box test (50 m)
+
+Run **Actions → wrf-forecast → Run workflow** and tick `red_box_test`. It adds a 50 m grid over the area north of Ellis Avenue and runs 1 hour. Blank cycle picks the newest; one from late morning (19-20Z) suits dust devils. Its results replace the latest HRVM run.
+
 ## Data assimilation
 
 HRVM currently runs WRFDA radar assimilation for NEXRAD Level II radial velocity. Reflectivity is not assimilated: WRFDA cannot do it with the generic `cv_options = 3` background error. Experimental conventional surface-observation assimilation is also wired into that same WRFDA analysis:
@@ -25,6 +29,6 @@ The manual forecast option is experimental; verify the WRFDA observation counts 
 
 ## Rebuilding the static geographic fields
 
-Run the **make-geo** workflow before the first forecast, and again after changing the grid layout. It commits `static/geo_em.d01.nc` to `d04.nc` and a preview of the 150 m domain.
+Run the **make-geo** workflow before the first forecast, and again after changing the grid layout. It commits `static/geo_em.d01.nc` to `d05.nc` and a preview of the 150 m domain.
 
 If any calculations are incorrect, or things need to be fixed, please open an issue.

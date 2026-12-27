@@ -134,11 +134,11 @@ while true; do
   stage="Preparing input data"; pct=0
   if [[ -f $LOG ]]; then
     stage="Initializing"
-    mapfile -t files < <(grep -o 'Writing wrfout_d04_[0-9_:-]*' "$LOG" | awk '{print $2}' | awk '!seen[$0]++')
+    mapfile -t files < <(grep -o "Writing wrfout_d0${MAX_DOM:-4}_[0-9_:-]*" "$LOG" | awk '{print $2}' | awk '!seen[$0]++')
     now=$(grep 'Timing for main' "$LOG" | tail -n1 | grep -o '[0-9-]\{10\}_[0-9:]\{8\}' | head -n1)
     hours=$(awk '$1=="run_hours" {gsub(/[^0-9]/,"",$3); print $3}' run/wrf/namelist.input)
     if [[ -n $now && ${#files[@]} -gt 0 && ${hours:-0} -gt 0 ]]; then
-      start=${files[0]#wrfout_d04_}
+      start=${files[0]#wrfout_d0${MAX_DOM:-4}_}
       pct=$(( 100 * ($(date -u -d "${now/_/ }" +%s) - $(date -u -d "${start/_/ }" +%s)) / (hours * 3600) ))
       (( pct > 100 )) && pct=100
       (( pct < 0 )) && pct=0
@@ -169,8 +169,8 @@ while true; do
       stage="Finalizing completed run"; pct=100
       cycle="${CYCLE:-}"
       if [[ ! "$cycle" =~ ^[0-9]{10}$ && -f $LOG ]]; then
-        first=$(grep -o 'Writing wrfout_d04_[0-9_:-]*' "$LOG" | head -n1 | awk '{print $2}')
-        [[ -n "$first" ]] && cycle=$(date -u -d "${first#wrfout_d04_}" +%Y%m%d%H)
+        first=$(grep -o "Writing wrfout_d0${MAX_DOM:-4}_[0-9_:-]*" "$LOG" | head -n1 | awk '{print $2}')
+        [[ -n "$first" ]] && cycle=$(date -u -d "${first#wrfout_d0${MAX_DOM:-4}_}" +%Y%m%d%H)
       fi
       if [[ "$cycle" =~ ^[0-9]{10}$ ]] && publish_completed_run "$cycle"; then
         stage="Complete"; pct=100

@@ -20,8 +20,9 @@ ulimit -s unlimited 2>/dev/null || true
 
 # Refuse to use a stale geogrid built for a different layout. This catches the
 # common case where domain.env changed but make-geo was not rerun.
-for spec in "d01 $DX" "d02 1350" "d03 450" "d04 150"; do
-  read -r dom dx <<< "$spec"
+for spec in "d01 $DX $E_WE $E_SN" "d02 1350 64 52" "d03 450 64 52" "d04 150 64 58" "d05 50 97 67"; do
+  read -r dom dx we sn <<< "$spec"
+  (( 10#${dom#d} <= MAX_DOM )) || continue
   geo=$REPO/static/geo_em.$dom.nc
   [[ -f $geo ]] || die "static/geo_em.$dom.nc is missing - run the make-geo workflow first"
   geo_header=$(ncdump -h "$geo") || die "could not inspect $geo"
@@ -29,7 +30,7 @@ for spec in "d01 $DX" "d02 1350" "d03 450" "d04 150"; do
     have=$(awk -F= -v k=":$key[[:space:]]*=" '$0 ~ k {gsub(/[ ;f]/,"",$2); print $2; exit}' <<< "$geo_header")
     awk -v a="$have" -v e="$dx" 'BEGIN {exit !(a+0 == e+0)}' || die "$geo has $key=$have, config requires $dx; run make-geo"
   done
-  for dim in "WEST-EAST $E_WE" "SOUTH-NORTH $E_SN"; do
+  for dim in "WEST-EAST $we" "SOUTH-NORTH $sn"; do
     read -r name want <<< "$dim"
     have=$(awk -v key=":${name}_GRID_DIMENSION" '$1==key {print $3; exit}' <<< "$geo_header")
     [[ $have == "$want" ]] || die "$geo $name size is '$have' but config requires $want; run make-geo"
@@ -85,7 +86,7 @@ cp /opt/WPS/metgrid/gribmap.txt metgrid/ 2>/dev/null || true
 # RAP awp130bgrb does not carry HRRR's QNWFA/QNIFA input fields.
 # HRVM uses standard Thompson (mp_physics=8), which takes no aerosol input.
 ln -s /opt/WPS/ungrib/Variable_Tables/Vtable.raphrrr Vtable   # RAP native (hybrid) levels
-cp "$REPO"/static/geo_em.d0[1-4].nc .
+cp "$REPO"/static/geo_em.d0[1-5].nc .
 
 # STAGE: all (default), wps (only the hours in HOURS), or model (met_em from met-in/)
 STAGE=${STAGE:-all}
@@ -207,7 +208,7 @@ grep -q 'SUCCESS COMPLETE WRF' rsl.error.0000 || { tail -n 30 rsl.error.0000 || 
 # The patched WRF image adds two fields. Warn if they are missing, but never
 # throw away a finished forecast over two map layers.
 missing=0
-for f in "$RUN"/wrf/wrfout_d04_*; do
+for f in "$RUN"/wrf/wrfout_d0${MAX_DOM}_*; do
   [[ -s $f ]] || continue
   hdr=$(ncdump -h "$f")
   for var in UP_HELI_0_3KM_MAX LTG_RATE_MAX_1H; do
@@ -229,12 +230,12 @@ done
 # Colons are not allowed in uploaded artifact file names, so 00:00:00 becomes 00-00-00.
 echo "== copying wrfout files to $OUT/wrfout"
 mkdir -p "$OUT/wrfout"
-for f in "$RUN"/wrf/wrfout_d04_*; do
+for f in "$RUN"/wrf/wrfout_d0${MAX_DOM}_*; do
   cp "$f" "$OUT/wrfout/$(basename "${f//:/-}")"
 done
 
 # ---- plots -----------------------------------------------------------------
 echo "== plotting"
-python3 "$REPO/scripts/plot.py" fcst --wrfout "$RUN"/wrf/wrfout_d04_* --outdir "$OUT/site" --cycle "$CYCLE"
-[[ -n ${SKIP_TILES:-} ]] || python3 "$REPO/scripts/tiles.py" "$OUT/site/map" "$RUN"/wrf/wrfout_d04_* || echo "map layers failed"
+python3 "$REPO/scripts/plot.py" fcst --wrfout "$RUN"/wrf/wrfout_d0${MAX_DOM}_* --outdir "$OUT/site" --cycle "$CYCLE"
+[[ -n ${SKIP_TILES:-} ]] || python3 "$REPO/scripts/tiles.py" "$OUT/site/map" "$RUN"/wrf/wrfout_d0${MAX_DOM}_* || echo "map layers failed"
 echo "== done: $OUT/site"
