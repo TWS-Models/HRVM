@@ -180,10 +180,6 @@ def plot_fcst(files, outdir, cycle):
                  length=4.2, linewidth=0.5, color="w")
         return m
 
-    def draw_precip(ax, i):
-        return ax.pcolormesh(lon, lat, np.ma.masked_less(precip[i], PRECIP_LEVELS[0]),
-                             cmap=pcmap, norm=pnorm, shading="auto")
-
     def draw_refl(ax, i):
         return ax.pcolormesh(lon, lat, np.ma.masked_less(refl[i], REFL_LEVELS[0]),
                              cmap=rcmap, norm=rnorm, shading="auto")
@@ -191,7 +187,6 @@ def plot_fcst(files, outdir, cycle):
     variables = [
         ("t2", "2-m temperature (°F)", draw_t2),
         ("wind", "10-m wind speed (kt) and barbs", draw_wind),
-        ("precip", "Accumulated precipitation since init (in)", draw_precip),
     ]
     if refl is not None:
         variables.append(("refl", "Composite reflectivity (dBZ)", draw_refl))
