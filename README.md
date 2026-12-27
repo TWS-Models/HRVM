@@ -6,6 +6,12 @@ Initialized from NOAA RAP and nested down to a 150 m large-eddy grid over Perris
 
 **This does not resolve individual dust devils**, which are mostly 10-100 m wide. At 150 m the model can show the larger convective circulations and convergence lines where they are favoured. Terrain and land use come from roughly 1 km data.
 
+## Map products
+
+Dust Devil Chance, max updraft, rotation (near-surface vorticity, 0-3 km updraft helicity), 10 m wind and gusts, 2 m temperature, dew point and humidity, CAPE and composite reflectivity.
+
+**Dust Devil Chance** is a 0-100 index, not a probability, and has not been checked against sightings. It is high when hot ground sits under a deep mixed layer (convective velocity 0.8 to 2.8 m/s, ground 4 to 18 K warmer than 2 m air) and fades out as 10 m wind goes from 5 to 11 m/s. It is zero over water and in rain.
+
 ## Red-box test (50 m)
 
 Run **Actions → wrf-forecast → Run workflow** and tick `red_box_test`. It adds a 50 m grid over the area north of Ellis Avenue and runs 1 hour. Blank cycle picks the newest; one from late morning (19-20Z) suits dust devils. Its results replace the latest HRVM run.
