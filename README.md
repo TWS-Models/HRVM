@@ -2,7 +2,9 @@
 
 This weather model models the small scale vortexes that occur in the Perris-Elsinore convergence zone.
 
-A Southern California weather model using a 3.6-km Lambert Conformal grid, initialized from NOAA RAP (13-km CONUS native-level GRIB2). The regional grid is sized to cover the Central/Southern California coast from the San Luis Obispo area through Yuma, Arizona, with adjacent Pacific waters.
+Initialized from NOAA RAP and nested down to a 150 m large-eddy grid over Perris and Romoland (33.7355 to 33.8045 N, 117.2265 to 117.1254 W). Grids: 4050 m, 1350 m, 450 m, 150 m. Forecast maps and data come from the 150 m grid. One run a day, 18Z + 6 h.
+
+**This does not resolve individual dust devils**, which are mostly 10-100 m wide. At 150 m the model can show the larger convective circulations and convergence lines where they are favoured. Terrain and land use come from roughly 1 km data.
 
 ## Data assimilation
 
@@ -23,6 +25,6 @@ The manual forecast option is experimental; verify the WRFDA observation counts 
 
 ## Rebuilding the static geographic fields
 
-The horizontal grid has 311 west-east points by 156 south-north points at 3,600 m spacing. After changing these settings, run the **make-geo** workflow and publish the regenerated `static/geo_em.d01.nc` and domain preview before running a forecast.
+Run the **make-geo** workflow before the first forecast, and again after changing the grid layout. It commits `static/geo_em.d01.nc` to `d04.nc` and a preview of the 150 m domain.
 
 If any calculations are incorrect, or things need to be fixed, please open an issue.

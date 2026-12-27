@@ -2,9 +2,8 @@ name: wrf-forecast
 
 on:
   schedule:
-    # One run per 3-hourly cycle. The planner starts before RAP has finished
-    # posting and waits for it, so the model starts as soon as the data is there.
-    - cron: "45 0,3,6,9,12,15,18,21 * * *"
+    # One daytime run from the 18Z cycle (10 AM PST), when dust devils form.
+    - cron: "45 18 * * *"
   workflow_dispatch:
     inputs:
       cycle:
@@ -110,11 +109,7 @@ jobs:
             return 0
           }
           hours_for_cycle() {
-            local h=$((10#${1:8:2}))
-            if (( h % 6 == 0 )); then echo 24
-            elif (( h % 3 == 0 )); then echo 18
-            else echo "${FCST_HOURS:-12}"
-            fi
+            echo "${FCST_HOURS:-6}"
           }
           valid_cycle() {
             [[ "$1" =~ ^[0-9]{10}$ ]] || return 1
@@ -333,7 +328,7 @@ jobs:
         run: |
           mkdir -p verify-out
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/work "$IMAGE" \
-            bash -c 'python3 /work/scripts/verify.py save /work/verify-out/${{ needs.plan.outputs.cycle }}.npz /work/run/wrf/wrfout_d01_*'
+            bash -c 'python3 /work/scripts/verify.py save /work/verify-out/${{ needs.plan.outputs.cycle }}.npz /work/run/wrf/wrfout_d04_*'
 
       - uses: actions/upload-artifact@v4
         continue-on-error: true
@@ -348,7 +343,7 @@ jobs:
         continue-on-error: true
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e MPLCONFIGDIR=/tmp -v "$PWD":/work "$IMAGE" \
-            bash -c 'python3 /work/scripts/tiles.py /work/live_out/map /work/run/wrf/wrfout_d01_*'
+            bash -c 'python3 /work/scripts/tiles.py /work/live_out/map /work/run/wrf/wrfout_d04_*'
           sudo mkdir -p out/site/map out/site/observations
           sudo cp live_out/map/*.png live_out/map/layers.json live_out/map/index.html out/site/map/
           if [[ -d live_out/observations ]]; then sudo cp live_out/observations/* out/site/observations/; fi

@@ -25,6 +25,6 @@ render "$REPO/config/namelist.wps.template" namelist.wps
 grep -q 'Successful completion of geogrid' geogrid.log || { tail -n 40 geogrid.log; die "geogrid did not finish"; }
 
 mkdir -p "$REPO/static"
-cp geo_em.d01.nc "$REPO/static/"
-python3 "$REPO/scripts/plot.py" geo --file geo_em.d01.nc --outdir "$REPO/static"
-echo "wrote $REPO/static/geo_em.d01.nc and domain.png"
+cp geo_em.d0[1-4].nc "$REPO/static/"
+python3 "$REPO/scripts/plot.py" geo --file geo_em.d04.nc --outdir "$REPO/static"
+echo "wrote $REPO/static/geo_em.d01-d04.nc and domain.png"
