@@ -226,9 +226,9 @@ text = f"""&wrfvar1
  mp_physics = 8,
  ra_lw_physics = 4,
  ra_sw_physics = 4,
- sf_sfclay_physics = 5,
+ sf_sfclay_physics = 1,
  sf_surface_physics = {lsm},
- bl_pbl_physics = 5,
+ bl_pbl_physics = 1,
  cu_physics = 0,
  num_soil_layers = {soil_layers},
 /
