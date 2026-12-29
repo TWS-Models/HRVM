@@ -1,7 +1,7 @@
 {
   "model": "HRVM",
   "cycle": "2026122900",
-  "updated_utc": "2026-12-29T03:48:24.318596+00:00",
+  "updated_utc": "2026-12-29T04:14:58.223686+00:00",
   "format": "NetCDF4 / deflate compression",
   "files": [
     {
@@ -28,6 +28,11 @@
       "hour": 4,
       "valid_time_utc": "2026-12-29T04:00:00Z",
       "file": "hrvm_f004.nc"
+    },
+    {
+      "hour": 5,
+      "valid_time_utc": "2026-12-29T05:00:00Z",
+      "file": "hrvm_f005.nc"
     }
   ]
 }
